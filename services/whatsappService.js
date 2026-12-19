@@ -283,6 +283,7 @@ async function sendKapsoWhatsAppMessage(toPhoneNumber, messageText, options = {}
  * Unified WhatsApp dispatcher.
  * Priority: Kapso (if configured) -> Twilio (if configured) -> Wappfly (if configured).
  * Never falls back on timeouts (since the primary provider may have already accepted the message).
+ * Preserves failure details from every attempted provider when all fallbacks fail.
  * @param {string} toPhoneNumber - Recipient's phone number.
  * @param {string} messageText - The body content of the message.
  * @param {object} [options] - Optional overrides forwarded to providers.
@@ -296,50 +297,71 @@ async function sendWhatsAppMessage(toPhoneNumber, messageText, options = {}) {
     throw new Error('Message text must be a non-empty string.');
   }
 
-  // 1. Primary: Kapso (Meta Cloud API proxy)
+  const providers = [];
   if (isKapsoConfigured()) {
-    try {
-      return await sendKapsoWhatsAppMessage(toPhoneNumber, messageText, options);
-    } catch (kapsoErr) {
-      if (isTimeoutError(kapsoErr)) {
-        throw kapsoErr;
-      }
-      if (isTwilioConfigured()) {
-        console.warn('[WhatsApp Service] Kapso dispatch failed, trying Twilio fallback...', kapsoErr.message);
-        try {
-          return await sendTwilioWhatsAppMessage(toPhoneNumber, messageText, options);
-        } catch (twilioErr) {
-          if (!isTimeoutError(twilioErr) && isConfiguredToken(process.env.WAPPFLY_API_TOKEN)) {
-            console.warn('[WhatsApp Service] Twilio fallback failed, trying Wappfly fallback...', twilioErr.message);
-            return await sendWappflyWhatsAppMessage(toPhoneNumber, messageText);
-          }
-          throw twilioErr;
-        }
-      }
-      if (isConfiguredToken(process.env.WAPPFLY_API_TOKEN)) {
-        console.warn('[WhatsApp Service] Kapso dispatch failed, trying Wappfly fallback...', kapsoErr.message);
-        return await sendWappflyWhatsAppMessage(toPhoneNumber, messageText);
-      }
-      throw kapsoErr;
-    }
+    providers.push({
+      name: 'Kapso',
+      send: () => sendKapsoWhatsAppMessage(toPhoneNumber, messageText, options),
+    });
   }
-
-  // 2. Twilio
-  // Only fallback to Wappfly on non-timeout errors (a timeout means Twilio may have accepted the message)
   if (isTwilioConfigured()) {
+    providers.push({
+      name: 'Twilio',
+      send: () => sendTwilioWhatsAppMessage(toPhoneNumber, messageText, options),
+    });
+  }
+  if (isConfiguredToken(process.env.WAPPFLY_API_TOKEN)) {
+    providers.push({
+      name: 'Wappfly',
+      send: () => sendWappflyWhatsAppMessage(toPhoneNumber, messageText),
+    });
+  }
+
+  if (!providers.length) {
+    throw new Error('No WhatsApp provider is configured (Kapso, Twilio, or Wappfly).');
+  }
+
+  const providerErrors = [];
+
+  for (let i = 0; i < providers.length; i += 1) {
+    const provider = providers[i];
     try {
-      return await sendTwilioWhatsAppMessage(toPhoneNumber, messageText, options);
-    } catch (twilioErr) {
-      if (!isTimeoutError(twilioErr) && isConfiguredToken(process.env.WAPPFLY_API_TOKEN)) {
-        console.warn('[WhatsApp Service] Twilio dispatch failed, trying Wappfly fallback...', twilioErr.message);
-        return await sendWappflyWhatsAppMessage(toPhoneNumber, messageText);
+      return await provider.send();
+    } catch (err) {
+      providerErrors.push({
+        provider: provider.name,
+        message: err.message,
+        statusCode: err.statusCode || err.response?.status || null,
+        code: err.code || null,
+      });
+
+      // Never fall back after a timeout — the provider may have already accepted the message
+      if (isTimeoutError(err)) {
+        err.providerErrors = providerErrors;
+        throw err;
       }
-      throw twilioErr;
+
+      if (i < providers.length - 1) {
+        const nextProvider = providers[i + 1].name;
+        console.warn(
+          `[WhatsApp Service] ${provider.name} dispatch failed, trying ${nextProvider} fallback... ${err.message}`
+        );
+      }
     }
   }
 
-  // 3. Otherwise, use Wappfly
-  return await sendWappflyWhatsAppMessage(toPhoneNumber, messageText);
+  if (providerErrors.length === 1) {
+    const singleErr = new Error(providerErrors[0].message);
+    singleErr.statusCode = providerErrors[0].statusCode;
+    singleErr.code = providerErrors[0].code;
+    singleErr.providerErrors = providerErrors;
+    throw singleErr;
+  }
+
+  const combined = providerErrors.map((e) => `${e.provider}: ${e.message}`).join(' | ');
+  const aggregateErr = new Error(`All WhatsApp providers failed — ${combined}`);
+  aggregateErr.providerErrors = providerErrors;
+  throw aggregateErr;
 }
 
 /**
