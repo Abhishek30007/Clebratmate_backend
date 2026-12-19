@@ -31,13 +31,21 @@ function createRedisClient() {
 
 /**
  * Returns a shared, fast-fail ioredis client for AI caching and health checks.
+ * Automatically recreates the client if a previous one ended after failed retries,
+ * so the API recovers without a restart once Redis comes back online.
  */
 function getRedisClient() {
-  if (!sharedCacheClient) {
-    sharedCacheClient = new Redis(cacheRedisOptions);
-    sharedCacheClient.on('error', (err) => {
+  if (!sharedCacheClient || sharedCacheClient.status === 'end') {
+    const client = new Redis(cacheRedisOptions);
+    client.on('error', (err) => {
       console.warn('[Redis Cache Client] Connection warning:', err.message);
     });
+    client.on('end', () => {
+      if (sharedCacheClient === client) {
+        sharedCacheClient = null;
+      }
+    });
+    sharedCacheClient = client;
   }
   return sharedCacheClient;
 }

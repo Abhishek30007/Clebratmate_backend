@@ -89,6 +89,20 @@ function buildDispatchJobId(entityType, entityId, scheduleVersion = 1) {
   return `${entityType}-${entityId}-v${scheduleVersion}`;
 }
 
+const INGEST_PUBLISH_TIMEOUT_MS = parseInt(process.env.INGEST_PUBLISH_TIMEOUT_MS || '2000', 10);
+
+function withQueueTimeout(promise, timeoutMs = INGEST_PUBLISH_TIMEOUT_MS, label = 'Redis queue operation') {
+  let timer = null;
+  const timeoutPromise = new Promise((_, reject) => {
+    timer = setTimeout(() => {
+      reject(new Error(`${label} timed out after ${timeoutMs}ms (Redis may be offline)`));
+    }, timeoutMs);
+  });
+  return Promise.race([promise, timeoutPromise]).finally(() => {
+    if (timer) clearTimeout(timer);
+  });
+}
+
 /**
  * Called by server.js routes to hand off an input event to worker.js via Redis.
  * server.js does NOT compute delays or schedule delayed jobs itself.
@@ -96,17 +110,21 @@ function buildDispatchJobId(entityType, entityId, scheduleVersion = 1) {
 async function publishIngestEvent({ entityType, action, entityId, scheduleVersion = 1 }) {
   const idStr = entityId.toString();
   const ingestJobId = `ingest-${entityType}-${idStr}-${action}-v${scheduleVersion}-${Date.now()}`;
-  return ingestQueue.add(
-    'ingest-event',
-    {
-      entityType,
-      action,
-      entityId: idStr,
-      scheduleVersion,
-    },
-    {
-      jobId: ingestJobId,
-    }
+  return withQueueTimeout(
+    ingestQueue.add(
+      'ingest-event',
+      {
+        entityType,
+        action,
+        entityId: idStr,
+        scheduleVersion,
+      },
+      {
+        jobId: ingestJobId,
+      }
+    ),
+    INGEST_PUBLISH_TIMEOUT_MS,
+    'ingestQueue.add'
   );
 }
 
@@ -131,7 +149,11 @@ async function publishIngestEventsBulk(events = []) {
       },
     };
   });
-  return ingestQueue.addBulk(jobs);
+  return withQueueTimeout(
+    ingestQueue.addBulk(jobs),
+    INGEST_PUBLISH_TIMEOUT_MS,
+    'ingestQueue.addBulk'
+  );
 }
 
 /**

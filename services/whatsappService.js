@@ -22,6 +22,21 @@ function isConfiguredToken(val, placeholderPrefix = 'your_') {
   return Boolean(val && !String(val).trim().startsWith(placeholderPrefix));
 }
 
+function isKapsoConfigured() {
+  return (
+    isConfiguredToken(process.env.KAPSO_API_KEY) &&
+    isConfiguredToken(process.env.KAPSO_PHONE_NUMBER_ID)
+  );
+}
+
+function isTwilioConfigured() {
+  return (
+    isConfiguredToken(process.env.TWILIO_ACCOUNT_SID) &&
+    isConfiguredToken(process.env.TWILIO_AUTH_TOKEN) &&
+    isConfiguredToken(process.env.TWILIO_WHATSAPP_NUMBER || process.env.TWILIO_PHONE_NUMBER)
+  );
+}
+
 function normalizeWhatsAppAddress(number) {
   const raw = String(number || '').trim();
   if (!raw) return '';
@@ -176,10 +191,101 @@ async function sendWappflyWhatsAppMessage(toPhoneNumber, messageText) {
 }
 
 /**
- * Unified WhatsApp dispatcher. Prioritizes Twilio if configured, otherwise falls back to Wappfly.
+ * Sends a WhatsApp message using Kapso's Meta-compatible Cloud API proxy.
+ * @param {string} toPhoneNumber - Recipient's phone number (e.g., +919876543210).
+ * @param {string} messageText - The body content of the message.
+ * @param {object} [options] - Optional overrides (timeoutMs, templateName, templateLanguage, templateComponents).
+ * @returns {Promise<object>}
+ */
+async function sendKapsoWhatsAppMessage(toPhoneNumber, messageText, options = {}) {
+  const apiKey = process.env.KAPSO_API_KEY;
+  const phoneNumberId = process.env.KAPSO_PHONE_NUMBER_ID;
+  const apiVersion = (process.env.KAPSO_API_VERSION || 'v24.0').trim();
+
+  if (!isConfiguredToken(apiKey) || !isConfiguredToken(phoneNumberId)) {
+    throw new Error('Kapso credentials (KAPSO_API_KEY, KAPSO_PHONE_NUMBER_ID) are not configured.');
+  }
+
+  const cleanTo = String(toPhoneNumber || '').replace(/\D/g, '');
+  if (!cleanTo) {
+    throw new Error('Invalid recipient phone number for Kapso WhatsApp.');
+  }
+
+  const url = `https://api.kapso.ai/meta/whatsapp/${apiVersion}/${phoneNumberId}/messages`;
+  const headers = {
+    'X-API-Key': apiKey.trim(),
+    'Content-Type': 'application/json',
+  };
+
+  let payload;
+  if (options.templateName) {
+    payload = {
+      messaging_product: 'whatsapp',
+      recipient_type: 'individual',
+      to: cleanTo,
+      type: 'template',
+      template: {
+        name: options.templateName,
+        language: { code: options.templateLanguage || 'en_US' },
+        ...(options.templateComponents ? { components: options.templateComponents } : {}),
+      },
+    };
+  } else {
+    payload = {
+      messaging_product: 'whatsapp',
+      recipient_type: 'individual',
+      to: cleanTo,
+      type: 'text',
+      text: {
+        body: messageText,
+      },
+    };
+  }
+
+  console.log(`[Kapso WhatsApp] Dispatching message via phone_number_id ${phoneNumberId} to ${cleanTo}...`);
+  try {
+    const response = await axios.post(url, payload, {
+      headers,
+      timeout: options.timeoutMs || 15000,
+    });
+    const messageId = response.data?.messages?.[0]?.id || '';
+    console.log(`[Kapso WhatsApp] Accepted! Message ID: ${messageId || 'n/a'}`);
+    return {
+      provider: 'kapso',
+      messageId,
+      status: 'accepted',
+      to: cleanTo,
+      hasStatusCallback: isConfiguredToken(process.env.KAPSO_WEBHOOK_SECRET),
+      raw: response.data,
+    };
+  } catch (err) {
+    if (isTimeoutError(err)) {
+      err.isTimeout = true;
+      throw err;
+    }
+    const rawErr = err.response?.data?.error;
+    const apiErr =
+      (typeof rawErr === 'string' ? rawErr : rawErr?.message) ||
+      err.response?.data?.message ||
+      err.message;
+    const nextSteps = err.response?.data?.next_steps;
+    const status = err.response?.status;
+    const fullMsg = nextSteps ? `${apiErr} (${nextSteps})` : apiErr;
+    const wrapped = new Error(status ? `Kapso HTTP ${status}: ${fullMsg}` : `Kapso error: ${fullMsg}`);
+    wrapped.code = err.code;
+    wrapped.statusCode = status;
+    wrapped.responseData = err.response?.data;
+    throw wrapped;
+  }
+}
+
+/**
+ * Unified WhatsApp dispatcher.
+ * Priority: Kapso (if configured) -> Twilio (if configured) -> Wappfly (if configured).
+ * Never falls back on timeouts (since the primary provider may have already accepted the message).
  * @param {string} toPhoneNumber - Recipient's phone number.
  * @param {string} messageText - The body content of the message.
- * @param {object} [options] - Optional overrides forwarded to Twilio.
+ * @param {object} [options] - Optional overrides forwarded to providers.
  * @returns {Promise<object>}
  */
 async function sendWhatsAppMessage(toPhoneNumber, messageText, options = {}) {
@@ -190,9 +296,37 @@ async function sendWhatsAppMessage(toPhoneNumber, messageText, options = {}) {
     throw new Error('Message text must be a non-empty string.');
   }
 
-  // If Twilio credentials are provided, use Twilio
+  // 1. Primary: Kapso (Meta Cloud API proxy)
+  if (isKapsoConfigured()) {
+    try {
+      return await sendKapsoWhatsAppMessage(toPhoneNumber, messageText, options);
+    } catch (kapsoErr) {
+      if (isTimeoutError(kapsoErr)) {
+        throw kapsoErr;
+      }
+      if (isTwilioConfigured()) {
+        console.warn('[WhatsApp Service] Kapso dispatch failed, trying Twilio fallback...', kapsoErr.message);
+        try {
+          return await sendTwilioWhatsAppMessage(toPhoneNumber, messageText, options);
+        } catch (twilioErr) {
+          if (!isTimeoutError(twilioErr) && isConfiguredToken(process.env.WAPPFLY_API_TOKEN)) {
+            console.warn('[WhatsApp Service] Twilio fallback failed, trying Wappfly fallback...', twilioErr.message);
+            return await sendWappflyWhatsAppMessage(toPhoneNumber, messageText);
+          }
+          throw twilioErr;
+        }
+      }
+      if (isConfiguredToken(process.env.WAPPFLY_API_TOKEN)) {
+        console.warn('[WhatsApp Service] Kapso dispatch failed, trying Wappfly fallback...', kapsoErr.message);
+        return await sendWappflyWhatsAppMessage(toPhoneNumber, messageText);
+      }
+      throw kapsoErr;
+    }
+  }
+
+  // 2. Twilio
   // Only fallback to Wappfly on non-timeout errors (a timeout means Twilio may have accepted the message)
-  if (process.env.TWILIO_ACCOUNT_SID && process.env.TWILIO_AUTH_TOKEN) {
+  if (isTwilioConfigured()) {
     try {
       return await sendTwilioWhatsAppMessage(toPhoneNumber, messageText, options);
     } catch (twilioErr) {
@@ -204,7 +338,7 @@ async function sendWhatsAppMessage(toPhoneNumber, messageText, options = {}) {
     }
   }
 
-  // Otherwise, use Wappfly
+  // 3. Otherwise, use Wappfly
   return await sendWappflyWhatsAppMessage(toPhoneNumber, messageText);
 }
 
@@ -230,8 +364,12 @@ async function applySendSuccessToLog(log, apiResponse, extraMetadata = null) {
     const sameSidAlreadySaved = Boolean(target.twilioSid && target.twilioSid === apiResponse.sid);
     const shouldApplyStatus = !sameSidAlreadySaved || incomingRank >= currentRank;
 
+    target.provider = 'twilio';
     if (!target.twilioSid) {
       target.twilioSid = apiResponse.sid;
+    }
+    if (!target.providerMessageId) {
+      target.providerMessageId = apiResponse.sid;
     }
     if (shouldApplyStatus) {
       target.deliveryStatus = incomingRaw;
@@ -241,10 +379,32 @@ async function applySendSuccessToLog(log, apiResponse, extraMetadata = null) {
         target.errorDetails = '';
       }
     }
+  } else if (apiResponse?.provider === 'kapso') {
+    const incomingRaw = String(apiResponse.status || 'accepted').trim().toLowerCase();
+    const currentRaw = String(target.deliveryStatus || 'pending').trim().toLowerCase();
+    const incomingRank = DELIVERY_STATUS_RANK[incomingRaw] ?? 1;
+    const currentRank = DELIVERY_STATUS_RANK[currentRaw] ?? 0;
+    const incomingId = String(apiResponse.messageId || '').trim();
+    const sameIdAlreadySaved = Boolean(target.providerMessageId && incomingId && target.providerMessageId === incomingId);
+    const shouldApplyStatus = !sameIdAlreadySaved || incomingRank >= currentRank;
+
+    target.provider = 'kapso';
+    if (incomingId && !target.providerMessageId) {
+      target.providerMessageId = incomingId;
+    }
+    if (shouldApplyStatus) {
+      target.deliveryStatus = incomingRaw;
+      target.status = mapTwilioStatusToLogStatus(incomingRaw, Boolean(apiResponse.hasStatusCallback));
+      if (target.status !== 'Failed') {
+        target.errorCode = '';
+        target.errorDetails = '';
+      }
+    }
   } else {
+    target.provider = apiResponse?.provider || target.provider || 'wappfly';
     const currentRaw = String(target.deliveryStatus || 'pending').trim().toLowerCase();
     const currentRank = DELIVERY_STATUS_RANK[currentRaw] ?? 0;
-    const isPriorPreSidFailure = !target.twilioSid && ['failed', 'undelivered', 'canceled'].includes(currentRaw);
+    const isPriorPreSidFailure = !target.twilioSid && !target.providerMessageId && ['failed', 'undelivered', 'canceled'].includes(currentRaw);
     if (isPriorPreSidFailure || DELIVERY_STATUS_RANK.sent >= currentRank) {
       target.deliveryStatus = 'sent';
       target.status = 'Sent';
@@ -271,8 +431,8 @@ async function markLogOutcomeUnknown(log, err, extraMetadata = null) {
   const currentRaw = String(target.deliveryStatus || 'pending').trim().toLowerCase();
   const currentRank = DELIVERY_STATUS_RANK[currentRaw] ?? 0;
 
-  // If a fast webhook already confirmed a SID/status, do not overwrite it with unknown
-  if (target.twilioSid || currentRank >= DELIVERY_STATUS_RANK.queued) {
+  // If a fast webhook already confirmed a provider ID/status, do not overwrite it with unknown
+  if (target.twilioSid || target.providerMessageId || currentRank >= DELIVERY_STATUS_RANK.queued) {
     return target;
   }
 
@@ -364,6 +524,67 @@ async function applyTwilioWebhookUpdate({ messageSid, messageStatus, errorCode =
 }
 
 /**
+ * Idempotently applies a Kapso webhook delivery status event to NotificationLog and Wish.
+ */
+async function applyKapsoWebhookUpdate({ messageId, messageStatus, errorCode = '', errorMessage = '' }) {
+  const id = String(messageId || '').trim();
+  const normalizedStatus = String(messageStatus || '').trim().toLowerCase();
+
+  if (!id || !normalizedStatus) {
+    return { matched: false, updated: false, reason: 'missing_id_or_status' };
+  }
+
+  const log = await NotificationLog.findOne({ providerMessageId: id });
+  if (!log) {
+    return { matched: false, updated: false, reason: 'log_not_found' };
+  }
+
+  const currentStatus = String(log.deliveryStatus || 'pending').trim().toLowerCase();
+  const currentRank = DELIVERY_STATUS_RANK[currentStatus] ?? 0;
+  const incomingRank = DELIVERY_STATUS_RANK[normalizedStatus];
+
+  if (incomingRank === undefined) {
+    return { matched: true, updated: false, reason: 'unknown_status', log };
+  }
+
+  if (incomingRank < currentRank || (incomingRank === currentRank && currentStatus === normalizedStatus)) {
+    return { matched: true, updated: false, reason: 'duplicate_or_stale', log };
+  }
+
+  log.provider = 'kapso';
+  log.deliveryStatus = normalizedStatus;
+  log.status = mapTwilioStatusToLogStatus(normalizedStatus, true);
+  log.lastWebhookAt = new Date();
+
+  const isFailure = ['failed', 'undelivered', 'canceled'].includes(normalizedStatus);
+  if (isFailure) {
+    if (errorCode) log.errorCode = String(errorCode);
+    const detailParts = [];
+    if (errorCode) detailParts.push(`Kapso Error ${errorCode}`);
+    detailParts.push(errorMessage || `WhatsApp delivery ${normalizedStatus}`);
+    log.errorDetails = detailParts.join(': ');
+  } else {
+    log.errorCode = '';
+    log.errorDetails = '';
+  }
+
+  await log.save();
+
+  if (log.wishId) {
+    if (isFailure) {
+      await Wish.findByIdAndUpdate(log.wishId, { status: 'FAILED', claimedJobId: null });
+    } else if (['queued', 'accepted', 'sending', 'sent', 'delivered', 'read'].includes(normalizedStatus)) {
+      await Wish.findOneAndUpdate(
+        { _id: log.wishId, status: 'PROCESSING' },
+        { $set: { status: 'FIRED', claimedJobId: null } }
+      );
+    }
+  }
+
+  return { matched: true, updated: true, log };
+}
+
+/**
  * Pull-reconciliation helper:
  * 1. Queries Twilio REST API for recent non-terminal logs that already have a SID
  *    in case a statusCallback webhook (2 -> 1) was missed during downtime.
@@ -385,7 +606,8 @@ async function syncPendingTwilioStatuses({ limit = 50 } = {}) {
   const pendingLogs = await NotificationLog.find({
     twilioSid: { $ne: '' },
     status: { $in: ['Pending', 'Sent'] },
-    dispatchType: { $ne: 'BullMQ Worker (Wappfly WhatsApp)' },
+    provider: { $nin: ['kapso', 'wappfly'] },
+    dispatchType: { $nin: ['BullMQ Worker (Wappfly WhatsApp)', 'BullMQ Worker (Kapso WhatsApp)'] },
   })
     .sort({ timestamp: -1 })
     .limit(limit);
@@ -419,10 +641,12 @@ async function syncPendingTwilioStatuses({ limit = 50 } = {}) {
   if (remaining > 0 && cleanFrom) {
     const unknownLogs = await NotificationLog.find({
       twilioSid: '',
+      providerMessageId: '',
       status: 'Pending',
       deliveryStatus: 'unknown',
       phoneNumber: { $ne: '' },
-      dispatchType: { $ne: 'BullMQ Worker (Wappfly WhatsApp)' },
+      provider: { $nin: ['kapso', 'wappfly'] },
+      dispatchType: { $nin: ['BullMQ Worker (Wappfly WhatsApp)', 'BullMQ Worker (Kapso WhatsApp)'] },
     })
       .sort({ timestamp: -1 })
       .limit(remaining);
@@ -485,15 +709,19 @@ async function syncPendingTwilioStatuses({ limit = 50 } = {}) {
 module.exports = {
   DELIVERY_STATUS_RANK,
   isConfiguredToken,
+  isKapsoConfigured,
+  isTwilioConfigured,
   normalizeWhatsAppAddress,
   getStatusCallbackUrl,
   isTimeoutError,
   mapTwilioStatusToLogStatus,
   sendWhatsAppMessage,
+  sendKapsoWhatsAppMessage,
   sendTwilioWhatsAppMessage,
   sendWappflyWhatsAppMessage,
   applySendSuccessToLog,
   markLogOutcomeUnknown,
   applyTwilioWebhookUpdate,
+  applyKapsoWebhookUpdate,
   syncPendingTwilioStatuses,
 };

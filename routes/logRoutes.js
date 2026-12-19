@@ -56,11 +56,12 @@ router.post('/:id/retry', async (req, res) => {
       return res.status(400).json({ success: false, message: `This message is already ${log.status}. Cannot retry.` });
     }
 
-    // Never re-send a row that already has a Twilio SID unless it is terminally Failed
-    if (log.twilioSid && log.status !== 'Failed') {
+    // Never re-send a row that already has a provider message ID / Twilio SID unless it is terminally Failed
+    const existingProviderId = log.twilioSid || log.providerMessageId;
+    if (existingProviderId && log.status !== 'Failed') {
       return res.status(409).json({
         success: false,
-        message: `This message was already accepted by Twilio (SID: ${log.twilioSid}, status: ${log.deliveryStatus}). It will not be re-sent. Wait for the webhook or click Sync Twilio Status.`,
+        message: `This message was already accepted by the provider (ID: ${existingProviderId}, status: ${log.deliveryStatus}). It will not be re-sent. Wait for the webhook or click Sync Twilio Status.`,
       });
     }
 
@@ -68,15 +69,22 @@ router.post('/:id/retry', async (req, res) => {
     if (log.deliveryStatus === 'unknown') {
       return res.status(409).json({
         success: false,
-        message: 'Previous send timed out with unknown outcome. Run Sync Twilio Status first to reconcile before retrying, to prevent duplicate messages.',
+        message: 'Previous send timed out with unknown outcome. Reconcile before retrying to prevent duplicate messages.',
       });
     }
 
-    // Archive any previously failed SID before creating a deliberate retry attempt
+    // Archive any previously failed provider ID / SID before creating a deliberate retry attempt
     const previousSids = Array.isArray(log.metadata?.previousSids) ? [...log.metadata.previousSids] : [];
+    const previousProviderMessageIds = Array.isArray(log.metadata?.previousProviderMessageIds)
+      ? [...log.metadata.previousProviderMessageIds]
+      : [];
     const shouldClearFailedSid = log.status === 'Failed' && Boolean(log.twilioSid);
+    const shouldClearFailedProviderId = log.status === 'Failed' && Boolean(log.providerMessageId);
     if (shouldClearFailedSid) {
       previousSids.push(log.twilioSid);
+    }
+    if (shouldClearFailedProviderId) {
+      previousProviderMessageIds.push(log.providerMessageId);
     }
 
     const updateFields = {
@@ -86,9 +94,14 @@ router.post('/:id/retry', async (req, res) => {
       errorDetails: '',
       timestamp: new Date(),
     };
-    if (shouldClearFailedSid) {
-      updateFields.twilioSid = '';
-      updateFields.metadata = { ...(log.metadata || {}), previousSids };
+    if (shouldClearFailedSid || shouldClearFailedProviderId) {
+      if (shouldClearFailedSid) updateFields.twilioSid = '';
+      if (shouldClearFailedProviderId) updateFields.providerMessageId = '';
+      updateFields.metadata = {
+        ...(log.metadata || {}),
+        ...(shouldClearFailedSid ? { previousSids } : {}),
+        ...(shouldClearFailedProviderId ? { previousProviderMessageIds } : {}),
+      };
     }
 
     // Atomic claim prevents concurrent double-clicks from dispatching twice
@@ -97,7 +110,7 @@ router.post('/:id/retry', async (req, res) => {
         _id: log._id,
         status: { $in: ['Pending', 'Failed'] },
         deliveryStatus: { $in: ['pending', 'failed', 'undelivered', 'canceled'] },
-        $or: [{ status: 'Failed' }, { twilioSid: '' }],
+        $or: [{ status: 'Failed' }, { twilioSid: '', providerMessageId: '' }],
       },
       { $set: updateFields },
       { returnDocument: 'after' }

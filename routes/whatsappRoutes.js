@@ -1,16 +1,34 @@
 const express = require('express');
+const crypto = require('crypto');
 const twilio = require('twilio');
 const router = express.Router();
 const {
+  isConfiguredToken,
   sendWhatsAppMessage,
   applySendSuccessToLog,
   markLogOutcomeUnknown,
   isTimeoutError,
   applyTwilioWebhookUpdate,
+  applyKapsoWebhookUpdate,
   syncPendingTwilioStatuses,
   getStatusCallbackUrl,
 } = require('../services/whatsappService');
 const NotificationLog = require('../models/NotificationLog');
+
+function verifyKapsoSignature(req) {
+  const secret = process.env.KAPSO_WEBHOOK_SECRET;
+  if (!isConfiguredToken(secret)) {
+    return true;
+  }
+  const signature = req.get('x-webhook-signature');
+  if (typeof signature !== 'string' || !req.rawBody) {
+    return false;
+  }
+  const expected = crypto.createHmac('sha256', secret.trim()).update(req.rawBody).digest('hex');
+  const a = Buffer.from(expected, 'utf8');
+  const b = Buffer.from(signature.trim(), 'utf8');
+  return a.length === b.length && crypto.timingSafeEqual(a, b);
+}
 
 /**
  * Validates Twilio X-Twilio-Signature when enabled or present on incoming webhooks.
@@ -156,6 +174,58 @@ router.post('/status-callback', async (req, res) => {
   } catch (error) {
     console.error('[Twilio Webhook Error]:', error.message);
     return res.status(500).json({ success: false, message: 'Failed to process Twilio status callback.' });
+  }
+});
+
+/**
+ * @route   POST /api/whatsapp/kapso-webhook
+ * @desc    Kapso webhook receiver for whatsapp.message.{sent,delivered,read,failed}
+ * @access  Public (HMAC-SHA256 verified when KAPSO_WEBHOOK_SECRET is set)
+ */
+router.post('/kapso-webhook', async (req, res) => {
+  try {
+    if (!verifyKapsoSignature(req)) {
+      console.warn('[Kapso Webhook] Rejected request with invalid X-Webhook-Signature.');
+      return res.status(401).json({ success: false, message: 'Invalid Kapso webhook signature.' });
+    }
+
+    const eventType = String(req.get('x-webhook-event') || req.body?.event || '').trim().toLowerCase();
+    const statusMap = {
+      'whatsapp.message.sent': 'sent',
+      'whatsapp.message.delivered': 'delivered',
+      'whatsapp.message.read': 'read',
+      'whatsapp.message.failed': 'failed',
+    };
+
+    const mappedStatus = statusMap[eventType] || String(req.body?.message?.kapso?.status || '').trim().toLowerCase();
+    const messageId = req.body?.message?.id || req.body?.statuses?.[0]?.id || '';
+    const errObj = req.body?.message?.errors?.[0] || req.body?.statuses?.[0]?.errors?.[0] || null;
+
+    if (!messageId || !mappedStatus) {
+      return res.status(200).json({ received: true, ignored: true, event: eventType || null });
+    }
+
+    const result = await applyKapsoWebhookUpdate({
+      messageId,
+      messageStatus: mappedStatus,
+      errorCode: errObj?.code ? String(errObj.code) : '',
+      errorMessage: errObj?.title || errObj?.message || '',
+    });
+
+    console.log(
+      `[Kapso Webhook] Event=${eventType} ID=${messageId} Status=${mappedStatus} Matched=${result.matched} Updated=${result.updated}`
+    );
+
+    return res.status(200).json({
+      received: true,
+      matched: result.matched,
+      updated: result.updated,
+      status: result.log?.status || null,
+      deliveryStatus: result.log?.deliveryStatus || null,
+    });
+  } catch (error) {
+    console.error('[Kapso Webhook Error]:', error.message);
+    return res.status(500).json({ success: false, message: 'Failed to process Kapso webhook.' });
   }
 });
 

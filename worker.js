@@ -18,9 +18,10 @@ const Wish = require('./models/Wish');
 const NotificationLog = require('./models/NotificationLog');
 const {
   isConfiguredToken,
+  isKapsoConfigured,
+  isTwilioConfigured,
   getStatusCallbackUrl,
-  sendTwilioWhatsAppMessage,
-  sendWappflyWhatsAppMessage,
+  sendWhatsAppMessage,
   applySendSuccessToLog,
   markLogOutcomeUnknown,
   syncPendingTwilioStatuses,
@@ -90,7 +91,7 @@ async function recoverPendingEvents() {
     const hasConfirmedSend = logs.some(
       (l) =>
         ['Sent', 'Delivered', 'Read'].includes(l.status) ||
-        (Boolean(l.twilioSid) && l.status === 'Pending')
+        ((Boolean(l.twilioSid) || Boolean(l.providerMessageId)) && l.status === 'Pending')
     );
     if (hasConfirmedSend) {
       await Wish.findOneAndUpdate(
@@ -182,7 +183,16 @@ connectDB()
     const dispatchWorker = new Worker(
       DISPATCH_QUEUE_NAME,
       async (job) => {
-        const { entityType, entityId, scheduleVersion = 1, logId: existingLogId, twilioSid: alreadySentSid } = job.data;
+        const {
+          entityType,
+          entityId,
+          scheduleVersion = 1,
+          logId: existingLogId,
+          twilioSid: alreadySentSid,
+          providerMessageId: alreadySentProviderId,
+          provider: alreadySentProvider,
+        } = job.data;
+        const alreadyAcceptedId = alreadySentSid || alreadySentProviderId;
         const Model = getModelByType(entityType);
         if (!Model || !entityId) {
           return { skipped: true, reason: 'invalid_dispatch_payload' };
@@ -198,15 +208,23 @@ connectDB()
             ? { $or: [{ scheduleVersion: 1 }, { scheduleVersion: { $exists: false } }] }
             : { scheduleVersion };
 
-        if (alreadySentSid) {
+        if (alreadyAcceptedId) {
           if (existingLogId) {
             const existingLog = await NotificationLog.findById(existingLogId);
-            if (existingLog && !existingLog.twilioSid) {
-              await applySendSuccessToLog(existingLog, {
-                sid: alreadySentSid,
-                status: existingLog.deliveryStatus || 'queued',
-                hasStatusCallback: Boolean(getStatusCallbackUrl()),
-              });
+            if (existingLog && !existingLog.twilioSid && !existingLog.providerMessageId) {
+              const recoveryRes = alreadySentProvider === 'kapso'
+                ? {
+                    provider: 'kapso',
+                    messageId: alreadyAcceptedId,
+                    status: existingLog.deliveryStatus || 'accepted',
+                    hasStatusCallback: isConfiguredToken(process.env.KAPSO_WEBHOOK_SECRET),
+                  }
+                : {
+                    sid: alreadyAcceptedId,
+                    status: existingLog.deliveryStatus || 'queued',
+                    hasStatusCallback: Boolean(getStatusCallbackUrl()),
+                  };
+              await applySendSuccessToLog(existingLog, recoveryRes);
             }
           }
           await Model.findOneAndUpdate(
@@ -219,7 +237,7 @@ connectDB()
             },
             { $set: { status: 'FIRED', claimedJobId: null } }
           );
-          console.log(`[Dispatch Worker] Finalized already-dispatched ${entityType}:${entityId} (SID: ${alreadySentSid}).`);
+          console.log(`[Dispatch Worker] Finalized already-dispatched ${entityType}:${entityId} (ID: ${alreadyAcceptedId}).`);
           return { success: true, recoveredFromDbBlip: true };
         }
 
@@ -252,6 +270,12 @@ connectDB()
           return { success: true, whatsappDisabled: true };
         }
 
+        const defaultDispatchType = isKapsoConfigured()
+          ? 'BullMQ Worker (Kapso WhatsApp)'
+          : isTwilioConfigured()
+          ? 'BullMQ Worker (Twilio WhatsApp)'
+          : 'BullMQ Worker (Wappfly WhatsApp)';
+
         // Reuse one NotificationLog across retries
         let log = existingLogId ? await NotificationLog.findById(existingLogId) : null;
         if (!log) {
@@ -262,17 +286,17 @@ connectDB()
             message: payload.messageText,
             status: 'Pending',
             deliveryStatus: 'dispatching',
-            dispatchType: 'BullMQ Worker (Twilio WhatsApp)',
+            dispatchType: defaultDispatchType,
             ...payload.linkField,
           });
           await job.updateData({ ...job.data, logId: log._id.toString() });
-        } else if (log.twilioSid) {
-          // Safeguard: never re-send if a SID was already written to DB
+        } else if (log.twilioSid || log.providerMessageId) {
+          // Safeguard: never re-send if a provider ID/SID was already written to DB
           await Model.findOneAndUpdate(
             { _id: entityId, $and: [versionFilter, { status: { $in: ['PENDING', 'PROCESSING'] } }] },
             { $set: { status: 'FIRED', claimedJobId: null } }
           );
-          return { success: true, alreadyHasSid: true, sid: log.twilioSid };
+          return { success: true, alreadyHasId: true, id: log.twilioSid || log.providerMessageId };
         } else if (log.deliveryStatus === 'unknown') {
           // Safeguard: never auto-resend a timed-out request with unknown outcome
           return { success: false, outcomeUnknown: true, entityType, entityId };
@@ -285,31 +309,44 @@ connectDB()
         }
 
         try {
-          const twilioRes = await sendTwilioWhatsAppMessage(payload.phoneNumber, payload.messageText, {
+          const sendRes = await sendWhatsAppMessage(payload.phoneNumber, payload.messageText, {
             logId: log._id.toString(),
             timeoutMs: 15000,
           });
 
-          // Persist SID in BullMQ job data before DB save so retries never resend to Twilio
+          // Persist provider ID in BullMQ job data before DB save so retries never resend
+          const persistedId = sendRes.sid || sendRes.messageId || '';
           await job.updateData({
             ...job.data,
             logId: log._id.toString(),
-            twilioSid: twilioRes.sid,
+            provider: sendRes.provider || '',
+            ...(sendRes.sid ? { twilioSid: sendRes.sid } : {}),
+            ...(persistedId ? { providerMessageId: persistedId } : {}),
           });
 
-          await applySendSuccessToLog(log, twilioRes, {
-            twilioSid: twilioRes.sid,
+          const dispatchTypeByProvider = {
+            kapso: 'BullMQ Worker (Kapso WhatsApp)',
+            twilio: 'BullMQ Worker (Twilio WhatsApp)',
+            wappfly: 'BullMQ Worker (Wappfly WhatsApp)',
+          };
+          if (dispatchTypeByProvider[sendRes.provider]) {
+            log.dispatchType = dispatchTypeByProvider[sendRes.provider];
+            await log.save();
+          }
+
+          await applySendSuccessToLog(log, sendRes, {
+            ...(sendRes.sid ? { twilioSid: sendRes.sid } : {}),
+            ...(sendRes.messageId ? { providerMessageId: sendRes.messageId } : {}),
             attempt: job.attemptsMade + 1,
             entityType,
           });
-        } catch (twErr) {
-          console.warn(`[Dispatch Worker] Twilio attempt failed for ${entityType}:${entityId}: ${twErr.message}`);
+        } catch (sendErr) {
+          console.warn(`[Dispatch Worker] WhatsApp dispatch failed for ${entityType}:${entityId}: ${sendErr.message}`);
 
-          // Ambiguous timeout: Twilio MAY have already accepted the message and created a SID.
-          // Do NOT retry client.messages.create() and do NOT fall back to Wappfly — park as
-          // "unknown" so the reconciler can discover the SID without sending a duplicate.
-          if (isTimeoutError(twErr)) {
-            await markLogOutcomeUnknown(log, twErr, {
+          // Ambiguous timeout: provider MAY have already accepted the message.
+          // Do NOT retry blindly and do NOT fall back — park as "unknown" to prevent duplicates.
+          if (isTimeoutError(sendErr)) {
+            await markLogOutcomeUnknown(log, sendErr, {
               attempt: job.attemptsMade + 1,
               entityType,
               timedOutAt: new Date().toISOString(),
@@ -320,31 +357,11 @@ connectDB()
             return { success: false, outcomeUnknown: true, entityType, entityId };
           }
 
-          // Only fallback to Wappfly on non-timeout errors when real Wappfly token is configured
-          const canFallbackWappfly = isConfiguredToken(process.env.WAPPFLY_API_TOKEN);
-
-          if (canFallbackWappfly) {
-            try {
-              const wappflyRes = await sendWappflyWhatsAppMessage(payload.phoneNumber, payload.messageText);
-              log.dispatchType = 'BullMQ Worker (Wappfly WhatsApp)';
-              await applySendSuccessToLog(log, wappflyRes, {
-                attempt: job.attemptsMade + 1,
-                entityType,
-              });
-            } catch (fallbackErr) {
-              log.status = 'Failed';
-              log.deliveryStatus = 'failed';
-              log.errorDetails = fallbackErr.message;
-              await log.save();
-              throw fallbackErr;
-            }
-          } else {
-            log.status = 'Failed';
-            log.deliveryStatus = 'failed';
-            log.errorDetails = twErr.message;
-            await log.save();
-            throw twErr;
-          }
+          log.status = 'Failed';
+          log.deliveryStatus = 'failed';
+          log.errorDetails = sendErr.message;
+          await log.save();
+          throw sendErr;
         }
 
         await Model.findByIdAndUpdate(entityId, { status: 'FIRED', claimedJobId: null });
@@ -389,7 +406,9 @@ connectDB()
     );
 
     // Run startup recovery for any PENDING or stuck PROCESSING DB records missing from Redis
-    if (!getStatusCallbackUrl()) {
+    if (isKapsoConfigured()) {
+      console.log(`[Worker] Primary WhatsApp Provider: Kapso (phone_number_id: ${process.env.KAPSO_PHONE_NUMBER_ID})`);
+    } else if (!getStatusCallbackUrl()) {
       console.warn(
         '[Worker Warning] Neither TWILIO_STATUS_CALLBACK_URL nor PUBLIC_BASE_URL is set. Status updates rely on the 5-minute pull reconciler.'
       );

@@ -1,4 +1,6 @@
 const express = require('express');
+const fs      = require('fs');
+const path    = require('path');
 const multer  = require('multer');
 const router  = express.Router();
 const Wish = require('../models/Wish');
@@ -164,18 +166,16 @@ router.post('/csv', upload.single('file'), async (req, res) => {
 });
 
 // @route   GET /api/import/sample
-// @desc    Download sample CSV template for bulk contact imports
+// @desc    Download sample CSV template (50 test contacts) for bulk contact imports
 router.get('/sample', (req, res) => {
-  const sampleCSV = [
-    'name,phoneNumber,eventType,eventDate,notificationTime,language,notes',
-    'Priya Sharma,+918252369636,Birthday,2026-12-15,09:00,English,Wishing you the happiest birthday filled with joy and success!',
-    'Rohan Verma,+919876543210,Anniversary,2026-11-28,10:30,Hindi,Congratulations on your milestone anniversary celebration!',
-    'Ananya Patel,+917654321098,Graduation,2026-12-01,08:00,English,So proud of your graduation achievement! Keep soaring high!',
-  ].join('\n');
+  const samplePath = path.join(__dirname, '..', 'data', 'sample_bulk_50_contacts.csv');
+  if (!fs.existsSync(samplePath)) {
+    return res.status(404).json({ success: false, message: 'Sample CSV file not found.' });
+  }
 
-  res.set('Content-Type', 'text/csv');
+  res.set('Content-Type', 'text/csv; charset=utf-8');
   res.set('Content-Disposition', 'attachment; filename="celebratemate-bulk-contacts.csv"');
-  res.send(sampleCSV);
+  res.sendFile(samplePath);
 });
 
 module.exports = router;

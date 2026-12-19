@@ -115,19 +115,22 @@ router.delete('/:id', async (req, res) => {
   try {
     const wish = await Wish.findById(req.params.id);
     if (!wish) return res.status(404).json({ message: 'Scheduled wish not found' });
-    
-    // Notify worker.js via Redis to cancel scheduled dispatch
+
+    const wishId = wish._id;
+    const scheduleVersion = wish.scheduleVersion || 1;
+    await wish.deleteOne();
+
+    // Notify worker.js via Redis to cancel scheduled dispatch (non-fatal if Redis is offline)
     try {
       await publishIngestEvent({
         entityType: 'wish',
         action: 'cancel',
-        entityId: wish._id,
-        scheduleVersion: wish.scheduleVersion || 1,
+        entityId: wishId,
+        scheduleVersion,
       });
     } catch (queueErr) {
       console.warn('[Redis Ingest Warning] Could not publish wish cancel event:', queueErr.message);
     }
-    await wish.deleteOne();
     res.json({ message: 'Scheduled wish successfully deleted' });
   } catch (error) {
     console.error('[DELETE /api/wishes/:id Error]:', error);

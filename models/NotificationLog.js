@@ -25,6 +25,16 @@ const notificationLogSchema = new mongoose.Schema({
     default: '',
     trim: true,
   },
+  provider: {
+    type: String,
+    enum: ['twilio', 'kapso', 'wappfly', ''],
+    default: '',
+  },
+  providerMessageId: {
+    type: String,
+    default: '',
+    trim: true,
+  },
   deliveryStatus: {
     type: String,
     default: 'pending',
@@ -53,6 +63,7 @@ const notificationLogSchema = new mongoose.Schema({
       'Automated Cron',
       'Manual Test',
       'BullMQ Worker (Twilio WhatsApp)',
+      'BullMQ Worker (Kapso WhatsApp)',
       'BullMQ Worker (Wappfly WhatsApp)',
       'BullMQ Worker',
     ],
@@ -80,5 +91,6 @@ const notificationLogSchema = new mongoose.Schema({
 
 notificationLogSchema.index({ status: 1, timestamp: -1 });
 notificationLogSchema.index({ twilioSid: 1 }, { sparse: true });
+notificationLogSchema.index({ providerMessageId: 1 }, { sparse: true });
 
 module.exports = mongoose.model('NotificationLog', notificationLogSchema);
