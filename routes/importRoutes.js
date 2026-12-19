@@ -21,32 +21,47 @@ const upload = multer({
 });
 
 /**
- * Robust CSV parser that parses raw CSV string into an array of row objects
+ * Splits a single CSV line into trimmed fields, supporting quoted commas
+ * and RFC 4180 escaped double-quotes ("").
+ */
+function splitCSVLine(line) {
+  const values = [];
+  let insideQuotes = false;
+  let currentVal = '';
+
+  for (let i = 0; i < line.length; i += 1) {
+    const char = line[i];
+    if (char === '"') {
+      if (insideQuotes && line[i + 1] === '"') {
+        currentVal += '"';
+        i += 1; // Skip escaped quote
+      } else {
+        insideQuotes = !insideQuotes;
+      }
+    } else if (char === ',' && !insideQuotes) {
+      values.push(currentVal.trim());
+      currentVal = '';
+    } else {
+      currentVal += char;
+    }
+  }
+  values.push(currentVal.trim());
+  return values;
+}
+
+/**
+ * Robust CSV parser that strips UTF-8 BOM (Excel exports), normalizes line endings,
+ * and parses quoted commas and escaped double-quotes.
  */
 function parseCSV(text) {
-  const lines = text.replace(/\r\n/g, '\n').replace(/\r/g, '\n').split('\n').filter(l => l.trim().length > 0);
+  const cleaned = String(text || '').replace(/^\uFEFF/, '');
+  const lines = cleaned.replace(/\r\n/g, '\n').replace(/\r/g, '\n').split('\n').filter(l => l.trim().length > 0);
   if (lines.length < 2) return [];
 
-  const headers = lines[0].split(',').map(h => h.trim().toLowerCase().replace(/^["']|["']$/g, ''));
+  const headers = splitCSVLine(lines[0]).map(h => h.toLowerCase());
 
   return lines.slice(1).map(line => {
-    // Basic CSV line splitter supporting quoted comma values
-    const values = [];
-    let insideQuotes = false;
-    let currentVal = '';
-    for (let i = 0; i < line.length; i++) {
-      const char = line[i];
-      if (char === '"') {
-        insideQuotes = !insideQuotes;
-      } else if (char === ',' && !insideQuotes) {
-        values.push(currentVal.trim().replace(/^["']|["']$/g, ''));
-        currentVal = '';
-      } else {
-        currentVal += char;
-      }
-    }
-    values.push(currentVal.trim().replace(/^["']|["']$/g, ''));
-
+    const values = splitCSVLine(line);
     return headers.reduce((obj, h, i) => {
       obj[h] = values[i] !== undefined ? values[i] : '';
       return obj;
@@ -68,7 +83,8 @@ router.post('/csv', upload.single('file'), async (req, res) => {
     return res.status(400).json({ success: false, message: 'CSV file is empty or has no data rows.' });
   }
 
-  const results = { imported: 0, skipped: 0, errors: [] };
+  const results = { imported: 0, skipped: 0, duplicates: 0, errors: [] };
+  const seenInUpload = new Set();
 
   // Process rows in batches of 50 with bulk Redis enqueue for 500+ events scale
   const BATCH_SIZE = 50;
@@ -117,6 +133,31 @@ router.post('/csv', upload.single('file'), async (req, res) => {
         // Validate or normalize time in HH:mm
         const timePattern = /^([01]\d|2[0-3]):[0-5]\d$/;
         const normalizedTime = timePattern.test(timeStr) ? timeStr : '09:00';
+
+        // Deduplicate within the same CSV upload and against existing PENDING wishes
+        const dateKey = parsedDate.toISOString().slice(0, 10);
+        const dedupKey = `${phoneNumber}|${dateKey}|${normalizedTime}|${category.toLowerCase()}`;
+        if (seenInUpload.has(dedupKey)) {
+          results.skipped++;
+          results.duplicates++;
+          results.errors.push(`Row ${lineNum} (${name}): Duplicate entry in uploaded CSV (${phoneNumber} on ${dateKey} ${normalizedTime}).`);
+          return;
+        }
+        seenInUpload.add(dedupKey);
+
+        const existingWish = await Wish.exists({
+          phoneNumber,
+          scheduledDate: parsedDate,
+          scheduledTime: normalizedTime,
+          category,
+          status: 'PENDING',
+        });
+        if (existingWish) {
+          results.skipped++;
+          results.duplicates++;
+          results.errors.push(`Row ${lineNum} (${name}): Duplicate of existing PENDING wish (${phoneNumber} on ${dateKey} ${normalizedTime}).`);
+          return;
+        }
 
         // Auto-generate message if blank
         const finalMessage = customMsg || `Happy ${category}, ${name}! Wishing you joy, health, and great celebration on this special day! 🎉`;
