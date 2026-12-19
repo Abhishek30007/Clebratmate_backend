@@ -37,6 +37,11 @@ const wishSchema = new mongoose.Schema({
     type: String,
     required: [true, 'Generated message is required'],
   },
+  language: {
+    type: String,
+    trim: true,
+    default: 'English',
+  },
   channels: {
     whatsapp: {
       type: Boolean,
@@ -59,5 +64,8 @@ const wishSchema = new mongoose.Schema({
 }, {
   timestamps: true,
 });
+
+wishSchema.index({ scheduledDate: 1 });
+wishSchema.index({ status: 1, scheduledDate: 1 });
 
 module.exports = mongoose.model('Wish', wishSchema);

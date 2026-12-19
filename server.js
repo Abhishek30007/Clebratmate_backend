@@ -9,7 +9,8 @@ const logRoutes      = require('./routes/logRoutes');
 const whatsappRoutes = require('./routes/whatsappRoutes');
 const importRoutes = require('./routes/importRoutes');
 const { getStatusCallbackUrl } = require('./services/whatsappService');
-const { createRedisClient } = require('./config/redis');
+const { getRedisClient } = require('./config/redis');
+const { getAICacheStats, SUPPORTED_LANGUAGES } = require('./services/aiService');
 
 const app = express();
 
@@ -31,13 +32,17 @@ app.use('/api/import',   importRoutes);
 app.get('/api/health', async (req, res) => {
   let redisStatus = 'disconnected';
   try {
-    const client = createRedisClient();
+    const client = getRedisClient();
+    if (client.status === 'wait') {
+      await client.connect();
+    }
     const pong = await client.ping();
     if (pong === 'PONG') redisStatus = 'connected';
-    await client.quit();
   } catch (err) {
     redisStatus = `error: ${err.message}`;
   }
+
+  const aiCache = await getAICacheStats();
 
   res.json({
     status: 'healthy',
@@ -45,7 +50,9 @@ app.get('/api/health', async (req, res) => {
     uptime: process.uptime(),
     scheduler: 'BullMQ + Redis (worker.js)',
     redis: redisStatus,
-    features: ['WhatsApp', 'AI Wishes', 'Greeting Cards', 'Wish History', 'Bulk CSV Import'],
+    aiCache,
+    supportedLanguages: SUPPORTED_LANGUAGES,
+    features: ['WhatsApp', 'AI Wishes (5+ Languages + Redis Cache)', 'Greeting Cards', 'Wish History', 'Bulk CSV Import'],
     integrations: {
       twilio: {
         configured: !!(process.env.TWILIO_ACCOUNT_SID && process.env.TWILIO_AUTH_TOKEN && (process.env.TWILIO_WHATSAPP_NUMBER || process.env.TWILIO_PHONE_NUMBER)),
@@ -66,6 +73,11 @@ connectDB().then(() => {
   app.listen(PORT, () => {
     console.log(`[Server] CelebrateMate API Producer running on port ${PORT}`);
     console.log(`[Server] Scheduler Mode: Redis + BullMQ (handled by worker.js; node-cron disabled)`);
+    if (!getStatusCallbackUrl()) {
+      console.warn(
+        '[Server Warning] Neither TWILIO_STATUS_CALLBACK_URL nor PUBLIC_BASE_URL is set. Twilio statusCallback webhooks are disabled; delivery updates will rely on the 5-minute pull reconciler only.'
+      );
+    }
   });
 }).catch(err => {
   console.error('[Server Error] Database connection failed:', err);

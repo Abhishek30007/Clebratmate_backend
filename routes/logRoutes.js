@@ -1,7 +1,13 @@
 const express = require('express');
 const router  = express.Router();
 const NotificationLog = require('../models/NotificationLog');
-const { sendWhatsAppMessage, applySendSuccessToLog } = require('../services/whatsappService');
+const Wish = require('../models/Wish');
+const {
+  sendWhatsAppMessage,
+  applySendSuccessToLog,
+  markLogOutcomeUnknown,
+  isTimeoutError,
+} = require('../services/whatsappService');
 
 // @route   GET /api/logs
 // @desc    Fetch paginated wish/delivery history logs
@@ -50,34 +56,99 @@ router.post('/:id/retry', async (req, res) => {
       return res.status(400).json({ success: false, message: `This message is already ${log.status}. Cannot retry.` });
     }
 
-    log.status         = 'Pending';
-    log.deliveryStatus = 'pending';
-    log.errorCode      = '';
-    log.errorDetails   = '';
-    await log.save();
-
-    try {
-      const apiResponse = await sendWhatsAppMessage(log.phoneNumber, log.message, {
-        logId: log._id.toString(),
+    // Never re-send a row that already has a Twilio SID unless it is terminally Failed
+    if (log.twilioSid && log.status !== 'Failed') {
+      return res.status(409).json({
+        success: false,
+        message: `This message was already accepted by Twilio (SID: ${log.twilioSid}, status: ${log.deliveryStatus}). It will not be re-sent. Wait for the webhook or click Sync Twilio Status.`,
       });
-      log.timestamp = new Date();
-      await applySendSuccessToLog(log, apiResponse);
-    } catch (sendErr) {
-      log.status         = 'Failed';
-      log.deliveryStatus = 'failed';
-      log.errorDetails   = sendErr.message;
-      log.timestamp      = new Date();
-      await log.save();
     }
 
-    res.json({
-      success: log.status !== 'Failed',
-      status: log.status,
-      deliveryStatus: log.deliveryStatus,
-      message: log.status !== 'Failed'
-        ? `Retry successful! Message dispatched via ${log.channel} (${log.status}).`
-        : `Retry failed: ${log.errorDetails}`,
-    });
+    // Never blindly retry a timed-out request whose outcome is unknown
+    if (log.deliveryStatus === 'unknown') {
+      return res.status(409).json({
+        success: false,
+        message: 'Previous send timed out with unknown outcome. Run Sync Twilio Status first to reconcile before retrying, to prevent duplicate messages.',
+      });
+    }
+
+    // Archive any previously failed SID before creating a deliberate retry attempt
+    const previousSids = Array.isArray(log.metadata?.previousSids) ? [...log.metadata.previousSids] : [];
+    const shouldClearFailedSid = log.status === 'Failed' && Boolean(log.twilioSid);
+    if (shouldClearFailedSid) {
+      previousSids.push(log.twilioSid);
+    }
+
+    const updateFields = {
+      status: 'Pending',
+      deliveryStatus: 'dispatching',
+      errorCode: '',
+      errorDetails: '',
+      timestamp: new Date(),
+    };
+    if (shouldClearFailedSid) {
+      updateFields.twilioSid = '';
+      updateFields.metadata = { ...(log.metadata || {}), previousSids };
+    }
+
+    // Atomic claim prevents concurrent double-clicks from dispatching twice
+    const claimedLog = await NotificationLog.findOneAndUpdate(
+      {
+        _id: log._id,
+        status: { $in: ['Pending', 'Failed'] },
+        deliveryStatus: { $in: ['pending', 'failed', 'undelivered', 'canceled'] },
+        $or: [{ status: 'Failed' }, { twilioSid: '' }],
+      },
+      { $set: updateFields },
+      { returnDocument: 'after' }
+    );
+
+    if (!claimedLog) {
+      return res.status(409).json({
+        success: false,
+        message: 'This message is already being dispatched or has a confirmed Twilio SID. Refresh logs and try Sync Twilio Status.',
+      });
+    }
+
+    try {
+      const apiResponse = await sendWhatsAppMessage(claimedLog.phoneNumber, claimedLog.message, {
+        logId: claimedLog._id.toString(),
+      });
+      const updated = await applySendSuccessToLog(claimedLog, apiResponse);
+      if (updated.wishId) {
+        await Wish.findByIdAndUpdate(updated.wishId, { status: 'FIRED', claimedJobId: null });
+      }
+      return res.json({
+        success: updated.status !== 'Failed',
+        status: updated.status,
+        deliveryStatus: updated.deliveryStatus,
+        message: `Retry successful! Message dispatched via ${updated.channel} (${updated.status}).`,
+      });
+    } catch (sendErr) {
+      if (isTimeoutError(sendErr)) {
+        const unknownLog = await markLogOutcomeUnknown(claimedLog, sendErr);
+        return res.status(202).json({
+          success: false,
+          outcomeUnknown: true,
+          status: unknownLog.status,
+          deliveryStatus: unknownLog.deliveryStatus,
+          message: 'Retry request timed out; outcome is unknown. It will not be auto-retried. Use Sync Twilio Status to reconcile.',
+        });
+      }
+
+      claimedLog.status         = 'Failed';
+      claimedLog.deliveryStatus = 'failed';
+      claimedLog.errorDetails   = sendErr.message;
+      claimedLog.timestamp      = new Date();
+      await claimedLog.save();
+
+      return res.json({
+        success: false,
+        status: claimedLog.status,
+        deliveryStatus: claimedLog.deliveryStatus,
+        message: `Retry failed: ${claimedLog.errorDetails}`,
+      });
+    }
   } catch (err) {
     console.error('[Retry Error]:', err);
     res.status(500).json({ success: false, message: 'Server error during retry.' });

@@ -111,6 +111,30 @@ async function publishIngestEvent({ entityType, action, entityId, scheduleVersio
 }
 
 /**
+ * Batch enqueue helper for bulk imports (e.g., 500+ CSV contacts) using BullMQ addBulk.
+ */
+async function publishIngestEventsBulk(events = []) {
+  if (!events.length) return [];
+  const now = Date.now();
+  const jobs = events.map(({ entityType, action, entityId, scheduleVersion = 1 }, idx) => {
+    const idStr = entityId.toString();
+    return {
+      name: 'ingest-event',
+      data: {
+        entityType,
+        action,
+        entityId: idStr,
+        scheduleVersion,
+      },
+      opts: {
+        jobId: `ingest-${entityType}-${idStr}-${action}-v${scheduleVersion}-${now}-${idx}`,
+      },
+    };
+  });
+  return ingestQueue.addBulk(jobs);
+}
+
+/**
  * Called inside worker.js to remove any queued/delayed dispatch jobs for an entity.
  */
 async function cancelDispatchInRedis(entityType, entityId, maxVersion = 10) {
@@ -206,6 +230,7 @@ module.exports = {
   calculateJobDelay,
   buildDispatchJobId,
   publishIngestEvent,
+  publishIngestEventsBulk,
   cancelDispatchInRedis,
   scheduleDispatchInRedis,
 };

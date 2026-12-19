@@ -5,6 +5,8 @@ const Wish = require('../models/Wish');
 
 const DELIVERY_STATUS_RANK = {
   pending: 0,
+  dispatching: 0,
+  unknown: 0.5,
   queued: 1,
   accepted: 1,
   sending: 2,
@@ -15,6 +17,16 @@ const DELIVERY_STATUS_RANK = {
   undelivered: 6,
   canceled: 6,
 };
+
+function isConfiguredToken(val, placeholderPrefix = 'your_') {
+  return Boolean(val && !String(val).trim().startsWith(placeholderPrefix));
+}
+
+function normalizeWhatsAppAddress(number) {
+  const raw = String(number || '').trim();
+  if (!raw) return '';
+  return raw.startsWith('whatsapp:') ? raw : `whatsapp:${raw}`;
+}
 
 /**
  * Resolves the public Twilio status callback URL from environment variables.
@@ -179,13 +191,13 @@ async function sendWhatsAppMessage(toPhoneNumber, messageText, options = {}) {
   }
 
   // If Twilio credentials are provided, use Twilio
-  // if twillo is down then send to wappfly
+  // Only fallback to Wappfly on non-timeout errors (a timeout means Twilio may have accepted the message)
   if (process.env.TWILIO_ACCOUNT_SID && process.env.TWILIO_AUTH_TOKEN) {
     try {
       return await sendTwilioWhatsAppMessage(toPhoneNumber, messageText, options);
     } catch (twilioErr) {
-      console.warn('[WhatsApp Service] Twilio dispatch failed, trying Wappfly fallback if configured...', twilioErr.message);
-      if (process.env.WAPPFLY_API_TOKEN) {
+      if (!isTimeoutError(twilioErr) && isConfiguredToken(process.env.WAPPFLY_API_TOKEN)) {
+        console.warn('[WhatsApp Service] Twilio dispatch failed, trying Wappfly fallback...', twilioErr.message);
         return await sendWappflyWhatsAppMessage(toPhoneNumber, messageText);
       }
       throw twilioErr;
@@ -198,25 +210,81 @@ async function sendWhatsAppMessage(toPhoneNumber, messageText, options = {}) {
 
 /**
  * Updates and saves a NotificationLog document with the provider API response.
+ * Re-reads the DB document first so a fast statusCallback webhook (2 -> 1)
+ * that arrived before this save is never regressed back to queued/sent.
  * @param {import('mongoose').Document} log
  * @param {object} apiResponse
  * @param {object} [extraMetadata]
  */
 async function applySendSuccessToLog(log, apiResponse, extraMetadata = null) {
+  const target = (log?._id ? await NotificationLog.findById(log._id) : null) || log;
+
   if (apiResponse?.sid) {
-    const rawStatus = String(apiResponse.status || 'queued').trim().toLowerCase();
-    log.twilioSid = apiResponse.sid;
-    log.deliveryStatus = rawStatus;
-    log.status = mapTwilioStatusToLogStatus(rawStatus, apiResponse.hasStatusCallback);
+    const incomingRaw = String(apiResponse.status || 'queued').trim().toLowerCase();
+    const currentRaw = String(target.deliveryStatus || 'pending').trim().toLowerCase();
+    const incomingRank = DELIVERY_STATUS_RANK[incomingRaw] ?? 1;
+    const currentRank = DELIVERY_STATUS_RANK[currentRaw] ?? 0;
+
+    // Protect against regressing a status already updated by a fast webhook for THIS SID,
+    // while still allowing a fresh accepted SID to overwrite a prior pre-SID failure.
+    const sameSidAlreadySaved = Boolean(target.twilioSid && target.twilioSid === apiResponse.sid);
+    const shouldApplyStatus = !sameSidAlreadySaved || incomingRank >= currentRank;
+
+    if (!target.twilioSid) {
+      target.twilioSid = apiResponse.sid;
+    }
+    if (shouldApplyStatus) {
+      target.deliveryStatus = incomingRaw;
+      target.status = mapTwilioStatusToLogStatus(incomingRaw, apiResponse.hasStatusCallback);
+      if (target.status !== 'Failed') {
+        target.errorCode = '';
+        target.errorDetails = '';
+      }
+    }
   } else {
-    log.deliveryStatus = 'sent';
-    log.status = 'Sent';
+    const currentRaw = String(target.deliveryStatus || 'pending').trim().toLowerCase();
+    const currentRank = DELIVERY_STATUS_RANK[currentRaw] ?? 0;
+    const isPriorPreSidFailure = !target.twilioSid && ['failed', 'undelivered', 'canceled'].includes(currentRaw);
+    if (isPriorPreSidFailure || DELIVERY_STATUS_RANK.sent >= currentRank) {
+      target.deliveryStatus = 'sent';
+      target.status = 'Sent';
+      target.errorCode = '';
+      target.errorDetails = '';
+    }
   }
   if (extraMetadata) {
-    log.metadata = { ...(log.metadata || {}), ...extraMetadata };
+    target.metadata = { ...(target.metadata || {}), ...extraMetadata };
   }
-  await log.save();
-  return log;
+  await target.save();
+  return target;
+}
+
+/**
+ * Records an ambiguous timeout outcome without marking the log Failed,
+ * preventing blind retries/fallbacks from creating duplicate sends.
+ * @param {import('mongoose').Document} log
+ * @param {Error} err
+ * @param {object} [extraMetadata]
+ */
+async function markLogOutcomeUnknown(log, err, extraMetadata = null) {
+  const target = (log?._id ? await NotificationLog.findById(log._id) : null) || log;
+  const currentRaw = String(target.deliveryStatus || 'pending').trim().toLowerCase();
+  const currentRank = DELIVERY_STATUS_RANK[currentRaw] ?? 0;
+
+  // If a fast webhook already confirmed a SID/status, do not overwrite it with unknown
+  if (target.twilioSid || currentRank >= DELIVERY_STATUS_RANK.queued) {
+    return target;
+  }
+
+  target.status = 'Pending';
+  target.deliveryStatus = 'unknown';
+  target.errorCode = '';
+  target.errorDetails = `Provider request timed out; outcome unknown (not auto-retried to prevent duplicate send). Run Sync Twilio Status to reconcile. Detail: ${err?.message || 'Timeout'}`;
+  if (extraMetadata) {
+    target.metadata = { ...(target.metadata || {}), ...extraMetadata };
+  }
+  await target.save();
+  return target;
 }
 
 /**
@@ -281,9 +349,14 @@ async function applyTwilioWebhookUpdate({ messageSid, messageStatus, errorCode =
 
   await log.save();
 
-  if (isFailure) {
-    if (log.wishId) {
-      await Wish.findByIdAndUpdate(log.wishId, { status: 'FAILED' });
+  if (log.wishId) {
+    if (isFailure) {
+      await Wish.findByIdAndUpdate(log.wishId, { status: 'FAILED', claimedJobId: null });
+    } else if (['queued', 'accepted', 'sending', 'sent', 'delivered', 'read'].includes(normalizedStatus)) {
+      await Wish.findOneAndUpdate(
+        { _id: log.wishId, status: 'PROCESSING' },
+        { $set: { status: 'FIRED', claimedJobId: null } }
+      );
     }
   }
 
@@ -291,11 +364,14 @@ async function applyTwilioWebhookUpdate({ messageSid, messageStatus, errorCode =
 }
 
 /**
- * Pull-reconciliation helper: queries Twilio REST API for recent non-terminal logs
- * in case a statusCallback webhook (2 -> 1) was missed during downtime.
+ * Pull-reconciliation helper:
+ * 1. Queries Twilio REST API for recent non-terminal logs that already have a SID
+ *    in case a statusCallback webhook (2 -> 1) was missed during downtime.
+ * 2. Performs best-effort SID discovery for timed-out ("unknown") logs with no SID
+ *    by matching exactly one unassigned Twilio message in a narrow time window.
  * @param {object} [options]
  * @param {number} [options.limit=50]
- * @returns {Promise<{checked: number, updated: number, errors: number}>}
+ * @returns {Promise<{checked: number, updated: number, discovered: number, errors: number}>}
  */
 async function syncPendingTwilioStatuses({ limit = 50 } = {}) {
   const accountSid = process.env.TWILIO_ACCOUNT_SID;
@@ -309,11 +385,13 @@ async function syncPendingTwilioStatuses({ limit = 50 } = {}) {
   const pendingLogs = await NotificationLog.find({
     twilioSid: { $ne: '' },
     status: { $in: ['Pending', 'Sent'] },
+    dispatchType: { $ne: 'BullMQ Worker (Wappfly WhatsApp)' },
   })
     .sort({ timestamp: -1 })
     .limit(limit);
 
   let updated = 0;
+  let discovered = 0;
   let errors = 0;
 
   for (const log of pendingLogs) {
@@ -332,11 +410,82 @@ async function syncPendingTwilioStatuses({ limit = 50 } = {}) {
     }
   }
 
-  return { checked: pendingLogs.length, updated, errors };
+  // Pass 2: Best-effort SID discovery for ambiguous timeout ("unknown") logs
+  const remaining = Math.max(limit - pendingLogs.length, 0);
+  const fromNumber = process.env.TWILIO_WHATSAPP_NUMBER || process.env.TWILIO_PHONE_NUMBER;
+  const cleanFrom = normalizeWhatsAppAddress(fromNumber);
+
+  let unknownChecked = 0;
+  if (remaining > 0 && cleanFrom) {
+    const unknownLogs = await NotificationLog.find({
+      twilioSid: '',
+      status: 'Pending',
+      deliveryStatus: 'unknown',
+      phoneNumber: { $ne: '' },
+      dispatchType: { $ne: 'BullMQ Worker (Wappfly WhatsApp)' },
+    })
+      .sort({ timestamp: -1 })
+      .limit(remaining);
+
+    unknownChecked = unknownLogs.length;
+
+    for (const log of unknownLogs) {
+      try {
+        const cleanTo = normalizeWhatsAppAddress(log.phoneNumber);
+        const anchorMs = new Date(log.createdAt || log.timestamp || Date.now()).getTime();
+        const windowStart = new Date(anchorMs - 2 * 60 * 1000);
+        const windowEndMs = anchorMs + 5 * 60 * 1000;
+
+        const candidates = await client.messages.list({
+          from: cleanFrom,
+          to: cleanTo,
+          dateSentAfter: windowStart,
+          limit: 20,
+        });
+
+        const matching = [];
+        for (const candidate of candidates) {
+          const sentMs = new Date(candidate.dateCreated || candidate.dateSent || 0).getTime();
+          if (sentMs < windowStart.getTime() || sentMs > windowEndMs) continue;
+          if (String(candidate.body || '') !== String(log.message || '')) continue;
+          const alreadyLinked = await NotificationLog.exists({ twilioSid: candidate.sid });
+          if (!alreadyLinked) {
+            matching.push(candidate);
+          }
+        }
+
+        if (matching.length === 1) {
+          const match = matching[0];
+          const result = await applyTwilioWebhookUpdate({
+            messageSid: match.sid,
+            messageStatus: match.status,
+            errorCode: match.errorCode ? String(match.errorCode) : '',
+            errorMessage: match.errorMessage || '',
+            logId: log._id.toString(),
+          });
+          if (result.updated) {
+            discovered += 1;
+            updated += 1;
+          }
+        } else if (matching.length > 1) {
+          console.warn(
+            `[Twilio Sync] Ambiguous discovery for log ${log._id}: found ${matching.length} matching unassigned Twilio messages; leaving for manual review.`
+          );
+        }
+      } catch (err) {
+        errors += 1;
+        console.warn(`[Twilio Sync] Failed to reconcile unknown log ${log._id}:`, err.message);
+      }
+    }
+  }
+
+  return { checked: pendingLogs.length + unknownChecked, updated, discovered, errors };
 }
 
 module.exports = {
   DELIVERY_STATUS_RANK,
+  isConfiguredToken,
+  normalizeWhatsAppAddress,
   getStatusCallbackUrl,
   isTimeoutError,
   mapTwilioStatusToLogStatus,
@@ -344,6 +493,7 @@ module.exports = {
   sendTwilioWhatsAppMessage,
   sendWappflyWhatsAppMessage,
   applySendSuccessToLog,
+  markLogOutcomeUnknown,
   applyTwilioWebhookUpdate,
   syncPendingTwilioStatuses,
 };

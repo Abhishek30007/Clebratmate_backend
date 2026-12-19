@@ -4,6 +4,8 @@ const router = express.Router();
 const {
   sendWhatsAppMessage,
   applySendSuccessToLog,
+  markLogOutcomeUnknown,
+  isTimeoutError,
   applyTwilioWebhookUpdate,
   syncPendingTwilioStatuses,
   getStatusCallbackUrl,
@@ -82,6 +84,15 @@ router.post('/send-test', async (req, res) => {
       data: apiResponse,
     });
   } catch (error) {
+    if (isTimeoutError(error)) {
+      await markLogOutcomeUnknown(log, error);
+      return res.status(202).json({
+        success: false,
+        outcomeUnknown: true,
+        message: 'WhatsApp request timed out; outcome is unknown. It was not retried or fallen back to avoid duplicates. Use Sync Twilio Status to reconcile.',
+      });
+    }
+
     // Update log entry to Failed with error details
     log.status = 'Failed';
     log.deliveryStatus = 'failed';

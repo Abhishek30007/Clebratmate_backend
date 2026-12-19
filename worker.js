@@ -17,9 +17,12 @@ const {
 const Wish = require('./models/Wish');
 const NotificationLog = require('./models/NotificationLog');
 const {
+  isConfiguredToken,
+  getStatusCallbackUrl,
   sendTwilioWhatsAppMessage,
   sendWappflyWhatsAppMessage,
   applySendSuccessToLog,
+  markLogOutcomeUnknown,
   syncPendingTwilioStatuses,
   isTimeoutError,
 } = require('./services/whatsappService');
@@ -33,10 +36,6 @@ function getModelByType(entityType) {
   return null;
 }
 
-function isConfiguredToken(val, placeholderPrefix = 'your_') {
-  return Boolean(val && !String(val).trim().startsWith(placeholderPrefix));
-}
-
 function buildPayloadFromDoc(entityType, doc) {
   return {
     recipientLabel: `${doc.contactName} (${doc.phoneNumber})`,
@@ -48,15 +47,19 @@ function buildPayloadFromDoc(entityType, doc) {
 }
 
 /**
- * On worker startup, ensures any upcoming (or recently due within 15 min) PENDING
- * Wish in MongoDB has a corresponding scheduled job in Redis.
+ * On worker startup:
+ * 1. Ensures any upcoming (or recently due within 15 min) PENDING Wish in MongoDB
+ *    has a corresponding scheduled job in Redis.
+ * 2. Recovers Wish documents left stuck in PROCESSING after a hard worker crash
+ *    WITHOUT re-sending any wish that already has a SID, sent status, or unknown timeout.
  */
 async function recoverPendingEvents() {
-  const pendingWishes = await Wish.find({ status: 'PENDING' });
-
   const MAX_PAST_GRACE_MS = 15 * 60 * 1000;
   let scheduledCount = 0;
   let skippedExpired = 0;
+  let recoveredProcessing = 0;
+  let finalizedProcessing = 0;
+  let leftUnknown = 0;
 
   const isWithinGraceOrFuture = (doc) => {
     const targetMs = getScheduledTimestamp(doc.scheduledDate, doc.scheduledTime);
@@ -64,6 +67,63 @@ async function recoverPendingEvents() {
     return Date.now() - targetMs <= MAX_PAST_GRACE_MS;
   };
 
+  // Recover stuck PROCESSING wishes before syncing PENDING ones
+  const processingWishes = await Wish.find({ status: 'PROCESSING' });
+  for (const wish of processingWishes) {
+    // 1. If its BullMQ job is still active/waiting/delayed/prioritized, leave it alone
+    if (wish.claimedJobId) {
+      try {
+        const existingJob = await dispatchQueue.getJob(wish.claimedJobId);
+        if (existingJob) {
+          const state = await existingJob.getState();
+          if (['active', 'waiting', 'delayed', 'prioritized'].includes(state)) {
+            continue;
+          }
+        }
+      } catch (jobErr) {
+        // Proceed conservatively to DB log inspection
+      }
+    }
+
+    // 2. Inspect linked NotificationLogs to avoid any duplicate send
+    const logs = await NotificationLog.find({ wishId: wish._id }).sort({ timestamp: -1 });
+    const hasConfirmedSend = logs.some(
+      (l) =>
+        ['Sent', 'Delivered', 'Read'].includes(l.status) ||
+        (Boolean(l.twilioSid) && l.status === 'Pending')
+    );
+    if (hasConfirmedSend) {
+      await Wish.findOneAndUpdate(
+        { _id: wish._id, status: 'PROCESSING', claimedJobId: wish.claimedJobId },
+        { $set: { status: 'FIRED', claimedJobId: null } }
+      );
+      finalizedProcessing += 1;
+      continue;
+    }
+
+    const hasInFlightOrUnknown = logs.some(
+      (l) =>
+        l.status === 'Pending' &&
+        (l.deliveryStatus === 'unknown' || l.deliveryStatus === 'dispatching')
+    );
+    if (hasInFlightOrUnknown) {
+      leftUnknown += 1;
+      continue;
+    }
+
+    // 3. Safe to reset back to PENDING (worker crashed before Twilio call or only non-timeout failure occurred)
+    const resetDoc = await Wish.findOneAndUpdate(
+      { _id: wish._id, status: 'PROCESSING', claimedJobId: wish.claimedJobId },
+      { $set: { status: 'PENDING', claimedJobId: null } },
+      { returnDocument: 'after' }
+    );
+    if (resetDoc && isWithinGraceOrFuture(resetDoc)) {
+      await scheduleDispatchInRedis('wish', resetDoc);
+      recoveredProcessing += 1;
+    }
+  }
+
+  const pendingWishes = await Wish.find({ status: 'PENDING' });
   for (const wish of pendingWishes) {
     if (!isWithinGraceOrFuture(wish)) {
       skippedExpired += 1;
@@ -74,7 +134,7 @@ async function recoverPendingEvents() {
   }
 
   console.log(
-    `[Worker Recovery] Synced ${scheduledCount} pending wish(es) into Redis (skipped ${skippedExpired} expired past-due item(s)).`
+    `[Worker Recovery] Synced ${scheduledCount} pending wish(es) into Redis (skipped ${skippedExpired} expired; PROCESSING recovery: ${recoveredProcessing} re-queued, ${finalizedProcessing} finalized as FIRED, ${leftUnknown} awaiting reconcile).`
   );
 }
 
@@ -133,6 +193,11 @@ connectDB()
         );
 
         // Fast-path if Twilio already accepted the message on an earlier attempt and only DB finalize failed
+        const versionFilter =
+          scheduleVersion === 1
+            ? { $or: [{ scheduleVersion: 1 }, { scheduleVersion: { $exists: false } }] }
+            : { scheduleVersion };
+
         if (alreadySentSid) {
           if (existingLogId) {
             const existingLog = await NotificationLog.findById(existingLogId);
@@ -140,21 +205,25 @@ connectDB()
               await applySendSuccessToLog(existingLog, {
                 sid: alreadySentSid,
                 status: existingLog.deliveryStatus || 'queued',
-                hasStatusCallback: true,
+                hasStatusCallback: Boolean(getStatusCallbackUrl()),
               });
             }
           }
-          await Model.findByIdAndUpdate(entityId, { status: 'FIRED', claimedJobId: null });
+          await Model.findOneAndUpdate(
+            {
+              _id: entityId,
+              $and: [
+                versionFilter,
+                { status: { $in: ['PENDING', 'PROCESSING'] } },
+              ],
+            },
+            { $set: { status: 'FIRED', claimedJobId: null } }
+          );
           console.log(`[Dispatch Worker] Finalized already-dispatched ${entityType}:${entityId} (SID: ${alreadySentSid}).`);
           return { success: true, recoveredFromDbBlip: true };
         }
 
         // Atomic claim prevents duplicate execution across concurrent workers or retries
-        const versionFilter =
-          scheduleVersion === 1
-            ? { $or: [{ scheduleVersion: 1 }, { scheduleVersion: { $exists: false } }] }
-            : { scheduleVersion };
-
         const claimed = await Model.findOneAndUpdate(
           {
             _id: entityId,
@@ -192,10 +261,27 @@ connectDB()
             channel: 'WhatsApp',
             message: payload.messageText,
             status: 'Pending',
+            deliveryStatus: 'dispatching',
             dispatchType: 'BullMQ Worker (Twilio WhatsApp)',
             ...payload.linkField,
           });
           await job.updateData({ ...job.data, logId: log._id.toString() });
+        } else if (log.twilioSid) {
+          // Safeguard: never re-send if a SID was already written to DB
+          await Model.findOneAndUpdate(
+            { _id: entityId, $and: [versionFilter, { status: { $in: ['PENDING', 'PROCESSING'] } }] },
+            { $set: { status: 'FIRED', claimedJobId: null } }
+          );
+          return { success: true, alreadyHasSid: true, sid: log.twilioSid };
+        } else if (log.deliveryStatus === 'unknown') {
+          // Safeguard: never auto-resend a timed-out request with unknown outcome
+          return { success: false, outcomeUnknown: true, entityType, entityId };
+        } else {
+          log.status = 'Pending';
+          log.deliveryStatus = 'dispatching';
+          log.errorCode = '';
+          log.errorDetails = '';
+          await log.save();
         }
 
         try {
@@ -219,9 +305,23 @@ connectDB()
         } catch (twErr) {
           console.warn(`[Dispatch Worker] Twilio attempt failed for ${entityType}:${entityId}: ${twErr.message}`);
 
+          // Ambiguous timeout: Twilio MAY have already accepted the message and created a SID.
+          // Do NOT retry client.messages.create() and do NOT fall back to Wappfly — park as
+          // "unknown" so the reconciler can discover the SID without sending a duplicate.
+          if (isTimeoutError(twErr)) {
+            await markLogOutcomeUnknown(log, twErr, {
+              attempt: job.attemptsMade + 1,
+              entityType,
+              timedOutAt: new Date().toISOString(),
+            });
+            console.warn(
+              `[Dispatch Worker] ${entityType}:${entityId} timed out with unknown outcome; parked for reconciliation (no auto-retry).`
+            );
+            return { success: false, outcomeUnknown: true, entityType, entityId };
+          }
+
           // Only fallback to Wappfly on non-timeout errors when real Wappfly token is configured
-          const canFallbackWappfly =
-            !isTimeoutError(twErr) && isConfiguredToken(process.env.WAPPFLY_API_TOKEN);
+          const canFallbackWappfly = isConfiguredToken(process.env.WAPPFLY_API_TOKEN);
 
           if (canFallbackWappfly) {
             try {
@@ -269,8 +369,10 @@ connectDB()
           return { skipped: true, reason: 'twilio_not_configured' };
         }
         const summary = await syncPendingTwilioStatuses({ limit: 50 });
-        if (summary.updated > 0) {
-          console.log(`[Reconcile Worker] Synced ${summary.updated}/${summary.checked} Twilio log(s).`);
+        if (summary.updated > 0 || summary.discovered > 0) {
+          console.log(
+            `[Reconcile Worker] Synced ${summary.updated}/${summary.checked} Twilio log(s) (${summary.discovered} SID(s) discovered).`
+          );
         }
         return summary;
       },
@@ -286,7 +388,12 @@ connectDB()
       { name: 'reconcile-twilio-statuses', data: {} }
     );
 
-    // Run startup recovery for any PENDING DB records missing from Redis
+    // Run startup recovery for any PENDING or stuck PROCESSING DB records missing from Redis
+    if (!getStatusCallbackUrl()) {
+      console.warn(
+        '[Worker Warning] Neither TWILIO_STATUS_CALLBACK_URL nor PUBLIC_BASE_URL is set. Status updates rely on the 5-minute pull reconciler.'
+      );
+    }
     await recoverPendingEvents();
 
     // Lifecycle logging

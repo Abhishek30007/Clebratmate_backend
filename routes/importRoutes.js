@@ -2,7 +2,8 @@ const express = require('express');
 const multer  = require('multer');
 const router  = express.Router();
 const Wish = require('../models/Wish');
-const { publishIngestEvent } = require('../jobs/notificationQueue');
+const { publishIngestEventsBulk } = require('../jobs/notificationQueue');
+const { normalizeLanguage } = require('../services/aiService');
 
 // Use memory storage for CSV parsing
 const upload = multer({
@@ -67,10 +68,12 @@ router.post('/csv', upload.single('file'), async (req, res) => {
 
   const results = { imported: 0, skipped: 0, errors: [] };
 
-  // Process rows in batches of 10
-  const BATCH_SIZE = 10;
+  // Process rows in batches of 50 with bulk Redis enqueue for 500+ events scale
+  const BATCH_SIZE = 50;
   for (let i = 0; i < rows.length; i += BATCH_SIZE) {
     const batch = rows.slice(i, i + BATCH_SIZE);
+    const createdWishes = [];
+
     await Promise.all(batch.map(async (row, idx) => {
       const lineNum = i + idx + 2; // Row number in file
       try {
@@ -81,6 +84,7 @@ router.post('/csv', upload.single('file'), async (req, res) => {
         const dateStr     = (row.date || row.eventdate || row['event date'] || row.scheduleddate || row['scheduled date'] || '').trim();
         const timeStr     = (row.time || row.notificationtime || row['notification time'] || row.scheduledtime || row['scheduled time'] || '09:00').trim();
         const customMsg   = (row.message || row.generatedmessage || row['generated message'] || row.notes || row.note || '').trim();
+        const language    = normalizeLanguage(row.language || row.lang || 'English');
 
         if (!name || !phoneNumber || !dateStr) {
           results.skipped++;
@@ -123,30 +127,36 @@ router.post('/csv', upload.single('file'), async (req, res) => {
           scheduledDate: parsedDate,
           scheduledTime: normalizedTime,
           generatedMessage: finalMessage,
+          language,
           channels: {
             whatsapp: true,
           },
           status: 'PENDING',
         });
 
-        // Push ingest event into Redis so worker.js schedules it
-        try {
-          await publishIngestEvent({
-            entityType: 'wish',
-            action: 'schedule',
-            entityId: newWish._id,
-            scheduleVersion: newWish.scheduleVersion,
-          });
-        } catch (queueErr) {
-          console.warn(`[Bulk Import] Could not publish Redis ingest event for ${newWish._id}:`, queueErr.message);
-        }
-
+        createdWishes.push(newWish);
         results.imported++;
       } catch (err) {
         results.skipped++;
         results.errors.push(`Row ${lineNum}: ${err.message}`);
       }
     }));
+
+    // Push batch of ingest events into Redis in one BullMQ addBulk call
+    if (createdWishes.length > 0) {
+      try {
+        await publishIngestEventsBulk(
+          createdWishes.map((w) => ({
+            entityType: 'wish',
+            action: 'schedule',
+            entityId: w._id,
+            scheduleVersion: w.scheduleVersion,
+          }))
+        );
+      } catch (queueErr) {
+        console.warn(`[Bulk Import] Could not publish Redis ingest batch:`, queueErr.message);
+      }
+    }
   }
 
   const status = results.imported > 0 ? 200 : 422;
@@ -157,10 +167,10 @@ router.post('/csv', upload.single('file'), async (req, res) => {
 // @desc    Download sample CSV template for bulk contact imports
 router.get('/sample', (req, res) => {
   const sampleCSV = [
-    'name,phoneNumber,eventType,eventDate,notificationTime,notes',
-    'Priya Sharma,+918252369636,Birthday,2026-12-15,09:00,Wishing you the happiest birthday filled with joy and success!',
-    'Rohan Verma,+919876543210,Anniversary,2026-11-28,10:30,Congratulations on your milestone anniversary celebration!',
-    'Ananya Patel,+917654321098,Graduation,2026-12-01,08:00,So proud of your graduation achievement! Keep soaring high!',
+    'name,phoneNumber,eventType,eventDate,notificationTime,language,notes',
+    'Priya Sharma,+918252369636,Birthday,2026-12-15,09:00,English,Wishing you the happiest birthday filled with joy and success!',
+    'Rohan Verma,+919876543210,Anniversary,2026-11-28,10:30,Hindi,Congratulations on your milestone anniversary celebration!',
+    'Ananya Patel,+917654321098,Graduation,2026-12-01,08:00,English,So proud of your graduation achievement! Keep soaring high!',
   ].join('\n');
 
   res.set('Content-Type', 'text/csv');

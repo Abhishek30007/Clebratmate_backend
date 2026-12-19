@@ -2,7 +2,12 @@ const express = require('express');
 const router = express.Router();
 const Wish = require('../models/Wish');
 const NotificationLog = require('../models/NotificationLog');
-const { sendWhatsAppMessage, applySendSuccessToLog } = require('../services/whatsappService');
+const {
+  sendWhatsAppMessage,
+  applySendSuccessToLog,
+  markLogOutcomeUnknown,
+  isTimeoutError,
+} = require('../services/whatsappService');
 const { publishIngestEvent } = require('../jobs/notificationQueue');
 
 // @route   GET /api/wishes
@@ -20,7 +25,7 @@ router.get('/', async (req, res) => {
 // @route   POST /api/wishes
 // @desc    Create a new scheduled wish and queue it in BullMQ
 router.post('/', async (req, res) => {
-  const { contactName, phoneNumber, email, category, scheduledDate, scheduledTime, generatedMessage, channels } = req.body;
+  const { contactName, phoneNumber, email, category, scheduledDate, scheduledTime, generatedMessage, language, channels } = req.body;
   try {
     const newWish = new Wish({
       contactName,
@@ -30,6 +35,7 @@ router.post('/', async (req, res) => {
       scheduledDate,
       scheduledTime,
       generatedMessage,
+      language,
       channels,
     });
     const savedWish = await newWish.save();
@@ -60,7 +66,7 @@ router.post('/', async (req, res) => {
 // @route   PUT /api/wishes/:id
 // @desc    Update an existing scheduled wish and update queue
 router.put('/:id', async (req, res) => {
-  const { contactName, phoneNumber, email, category, scheduledDate, scheduledTime, generatedMessage, channels, status } = req.body;
+  const { contactName, phoneNumber, email, category, scheduledDate, scheduledTime, generatedMessage, language, channels, status } = req.body;
   try {
     const wish = await Wish.findById(req.params.id);
     if (!wish) return res.status(404).json({ message: 'Scheduled wish not found' });
@@ -72,6 +78,7 @@ router.put('/:id', async (req, res) => {
     if (scheduledDate !== undefined) wish.scheduledDate = scheduledDate;
     if (scheduledTime !== undefined) wish.scheduledTime = scheduledTime;
     if (generatedMessage !== undefined) wish.generatedMessage = generatedMessage;
+    if (language !== undefined) wish.language = language;
     if (channels !== undefined) wish.channels = channels;
     if (status !== undefined) wish.status = status;
     wish.scheduleVersion = (wish.scheduleVersion || 1) + 1;
@@ -154,6 +161,14 @@ router.post('/:id/test-whatsapp', async (req, res) => {
       await applySendSuccessToLog(log, apiResponse);
       res.json({ success: true, message: `WhatsApp test successfully sent to ${wish.phoneNumber}`, data: apiResponse });
     } catch (apiError) {
+      if (isTimeoutError(apiError)) {
+        await markLogOutcomeUnknown(log, apiError);
+        return res.status(202).json({
+          success: false,
+          outcomeUnknown: true,
+          message: 'WhatsApp test request timed out; outcome is unknown. It was not retried or fallen back to avoid duplicates. Use Sync Twilio Status to reconcile.',
+        });
+      }
       log.status = 'Failed';
       log.deliveryStatus = 'failed';
       log.errorDetails = apiError.message;
